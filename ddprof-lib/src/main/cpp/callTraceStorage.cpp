@@ -492,21 +492,18 @@ void CallTraceStorage::processTraces(std::function<void(const std::unordered_set
         }
     });
 
-    // Step 3: Clear original_standby after collection -> it will become the new active
-    original_standby->clear();
-
     {
         // Critical section for table swap operations - disallow signals to interrupt
         // Minimize the critical section by using the lexical scope around the critical code
         CriticalSection cs;
         
-        // Step 4: standby (now empty) becomes new active
+        // Step 3: standby becomes new active (must be done before clearing to avoid new samples going to old storage)
         // SYNCHRONIZATION POINT: After this store, new put() operations will target original_standby
         // but ongoing put() operations may still be accessing original_active via hazard pointers
         // MEMORY_ORDER_RELEASE: Critical - synchronizes with acquire loads in put() method
         __atomic_store_n(&_active_storage, original_standby, __ATOMIC_RELEASE);
 
-        // Step 5: Complete the rotation: active→scratch, scratch→standby
+        // Step 4: Complete the rotation: active→scratch, scratch→standby
         // MEMORY_ORDER_RELEASE: Ensures visibility of storage state changes to hazard pointer system
         __atomic_exchange_n(&_scratch_storage, original_active, __ATOMIC_RELEASE);
         __atomic_store_n(&_standby_storage, original_scratch, __ATOMIC_RELEASE);
@@ -516,22 +513,27 @@ void CallTraceStorage::processTraces(std::function<void(const std::unordered_set
     // Do this outside of the critical section not to block the new active area needlessly
     HazardPointer::waitForHazardPointersToClear(original_active);
 
-    // Step 6: Collect from old active directly to _traces_buffer with hook for immediate preservation
+    // Step 5: Collect from old active directly to _traces_buffer with hook for immediate preservation
     original_active->collect(_traces_buffer, [&](CallTrace* trace) {
         if (_preserve_set_buffer.find(trace->trace_id) != _preserve_set_buffer.end()) {
             original_scratch->putWithExistingId(trace, 1);
         }
     });
 
-    // Step 7: Update the instance id for the recently retired active buffer
+    // Step 6: Update the instance id for the recently retired active buffer
     original_active->setInstanceId(getNextInstanceId());
     
-    // Step 8: Add dropped trace and call processor
+    // Step 7: Add dropped trace and call processor
     _traces_buffer.insert(getDroppedTrace());
 
+    // Step 8: Process traces while they are still valid in memory
+    // processor must complete before clearing original_standby and original_active
+    // because _traces_buffer contains pointers to CallTrace objects allocated by their LinearAllocators
     processor(_traces_buffer);
 
-    // Step 9: Clear the original active area (now scratch)
+    // Step 9: Clear both retired tables now that processing is complete
+    // Safe to free memory now that processor has finished accessing the CallTrace objects
+    original_standby->clear();
     original_active->clear();
     
     // Triple-buffer rotation maintains trace continuity with thread-safe malloc-free operations:
